@@ -1,0 +1,85 @@
+version: '3.8'
+
+services:
+  mongo:
+    image: mongo:7.0
+    container_name: options-mongo
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:-admin}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-password}
+      MONGO_INITDB_DATABASE: options_screener
+    volumes:
+      - mongo_data:/data/db
+      - ./mongo-init:/docker-entrypoint-initdb.d:ro
+    command: ["--replSet", "rs0", "--bind_ip_all"]
+    healthcheck:
+      test: echo "try { rs.status() } catch (err) { rs.initiate({_id:'rs0',members:[{_id:0,host:'localhost:27017'}]}) }" | mongosh -u $${MONGO_INITDB_ROOT_USERNAME} -p $${MONGO_INITDB_ROOT_PASSWORD} --authenticationDatabase admin
+      interval: 5s
+      timeout: 30s
+      start_period: 10s
+      retries: 30
+    networks:
+      - options-network
+
+  rust-ingestion:
+    build:
+      context: ./rust-ingestion
+      dockerfile: Dockerfile
+    container_name: options-ingestion
+    restart: unless-stopped
+    depends_on:
+      mongo:
+        condition: service_healthy
+    environment:
+      POLYGON_API_KEY: ${POLYGON_API_KEY}
+      MONGO_URI: mongodb://${MONGO_ROOT_USER:-admin}:${MONGO_ROOT_PASSWORD:-password}@mongo:27017/options_screener?authSource=admin&replicaSet=rs0
+      RUST_LOG: info
+      BATCH_SIZE: 1000
+      MAX_CONCURRENT_TASKS: 100
+    networks:
+      - options-network
+
+  python-analytics:
+    build:
+      context: ./python-analytics
+      dockerfile: Dockerfile
+    container_name: options-analytics
+    restart: unless-stopped
+    ports:
+      - "8001:8001"
+    depends_on:
+      mongo:
+        condition: service_healthy
+    environment:
+      MONGO_URI: mongodb://${MONGO_ROOT_USER:-admin}:${MONGO_ROOT_PASSWORD:-password}@mongo:27017/options_screener?authSource=admin&replicaSet=rs0
+      PYTHONUNBUFFERED: 1
+    networks:
+      - options-network
+
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    container_name: options-web
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    depends_on:
+      - mongo
+      - python-analytics
+    environment:
+      MONGO_URI: mongodb://${MONGO_ROOT_USER:-admin}:${MONGO_ROOT_PASSWORD:-password}@mongo:27017/options_screener?authSource=admin&replicaSet=rs0
+      PYTHON_ANALYTICS_URL: http://python-analytics:8001
+      NEXT_PUBLIC_WS_URL: ws://localhost:3000/api/ws
+    networks:
+      - options-network
+
+volumes:
+  mongo_data:
+
+networks:
+  options-network:
+    driver: bridge
